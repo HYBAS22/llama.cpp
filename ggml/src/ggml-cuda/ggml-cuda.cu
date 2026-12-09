@@ -1,3 +1,9 @@
+#if defined(_WIN32)
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
+
 #include "ggml-cuda.h"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
@@ -1776,7 +1782,28 @@ static bool ggml_backend_buft_is_cuda_host(ggml_backend_buffer_type_t buft) {
     return buft->iface.get_name == ggml_backend_cuda_host_buffer_type_name;
 }
 
+#if defined(_WIN32)
+static std::map<void *, size_t> g_ggml_large_allocs;
+static std::mutex g_ggml_large_allocs_mutex;
+#endif
+
 static void ggml_backend_cuda_host_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+#if defined(_WIN32)
+    {
+        std::lock_guard<std::mutex> lock(g_ggml_large_allocs_mutex);
+        auto it = g_ggml_large_allocs.find(buffer->context);
+        if (it != g_ggml_large_allocs.end()) {
+            void * ptr = it->first;
+            g_ggml_large_allocs.erase(it);
+            cudaError_t err = cudaHostUnregister(ptr);
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            return;
+        }
+    }
+#endif
     CUDA_CHECK(cudaFreeHost(buffer->context));
 }
 
@@ -1784,6 +1811,32 @@ static void * ggml_cuda_host_malloc(size_t size) {
     if (ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
     }
+
+#if defined(_WIN32)
+    // opt-in large pages (GGML_LARGE_PAGES=1): needs SeLockMemoryPrivilege, falls back cleanly
+    static const bool use_large_pages = ggml_cuda_env_flag("GGML_LARGE_PAGES");
+    if (use_large_pages) {
+        const size_t page = GetLargePageMinimum();
+        if (page != 0) {
+            const size_t rounded = ((size + page - 1) / page) * page;
+            void * ptr = VirtualAlloc(nullptr, rounded, MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+            if (ptr != nullptr) {
+                cudaError_t err = cudaHostRegister(ptr, rounded, cudaHostRegisterPortable);
+                if (err == cudaSuccess) {
+                    {
+                        std::lock_guard<std::mutex> lock(g_ggml_large_allocs_mutex);
+                        g_ggml_large_allocs[ptr] = rounded;
+                    }
+                    fprintf(stderr, "ggml_cuda_host_malloc: large-page allocation %.2f MiB engaged\n", size / 1024.0 / 1024.0);
+                    return ptr;
+                }
+                (void)cudaGetLastError();
+                VirtualFree(ptr, 0, MEM_RELEASE);
+            }
+        }
+        fprintf(stderr, "ggml_cuda_host_malloc: large pages unavailable (privilege?), falling back to cudaMallocHost\n");
+    }
+#endif
 
     void * ptr = nullptr;
     cudaError_t err = cudaMallocHost((void **) &ptr, size);

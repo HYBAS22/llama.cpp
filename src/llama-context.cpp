@@ -2451,9 +2451,15 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         }
 
         // plot the computation graph in dot format (for debugging purposes)
-        //if (n_past%100 == 0) {
-        //    ggml_graph_dump_dot(gf, NULL, "llama.dot");
-        //}
+        {
+            static bool dumped = false;
+            if (!dumped && ubatch.n_tokens == 1) {
+                if (const char * path = getenv("LLAMA_GRAPH_DUMP_DOT")) {
+                    ggml_graph_dump_dot(res->get_gf(), NULL, path);
+                    dumped = true;
+                }
+            }
+        }
 
         auto * t_logits  = res->get_logits();
         auto * t_embd    = cparams.embeddings       ? res->get_embd()     : nullptr;
