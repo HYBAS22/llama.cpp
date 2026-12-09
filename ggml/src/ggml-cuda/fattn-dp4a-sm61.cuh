@@ -51,7 +51,7 @@ static __device__ __forceinline__ void ggml_cuda_fattn_dp4a_load_rows_to_smem(
     }
 }
 
-template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_sparse>
+template <int D, int ncols1, int ncols2, ggml_type type_K, ggml_type type_V, bool use_logit_softcap, bool use_sparse, bool skip_masked = false>
 __launch_bounds__(128, 2)
 static __global__ void flash_attn_ext_dp4a_sm61(
         const float2 * Q_ptr,
@@ -213,9 +213,20 @@ static __global__ void flash_attn_ext_dp4a_sm61(
             kq_lane[jc0] = -FLT_MAX / 2.0f;
         }
 
+        // per-warp row skip: every lane in this warp shares one query token, so if row r is
+        // masked for that token (its p would be 0) the whole warp can skip the KQ dot for r.
+        // lane r's own mask_lane says whether r is visible; broadcast it with one shfl per row.
+        const int row_vis_lane = (lane_active && isfinite(mask_lane)) ? 1 : 0;
+        auto warp_row_visible = [&](const int r) {
+            return !skip_masked || !has_mask || __shfl_sync(0xffffffffu, row_vis_lane, r) != 0;
+        };
+
         if (full_tile) {
 #pragma unroll 4
             for (int r = 0; r < nbatch_fa; ++r) {
+                if (!warp_row_visible(r)) {
+                    continue;
+                }
                 const char * K_row = KV_smem + r * K_stride_smem;
 #pragma unroll
                 for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -231,6 +242,9 @@ static __global__ void flash_attn_ext_dp4a_sm61(
             }
         } else {
             for (int r = 0; r < k_sup; ++r) {
+                if (!warp_row_visible(r)) {
+                    continue;
+                }
                 const char * K_row = KV_smem + r * K_stride_smem;
 #pragma unroll
                 for (int jc0 = 0; jc0 < cpw; ++jc0) {
@@ -284,6 +298,9 @@ static __global__ void flash_attn_ext_dp4a_sm61(
         }
 
         auto accum_v_row = [&](const int r) {
+            if (!warp_row_visible(r)) {
+                return; // p_lane[*] would be 0 for every head of this warp's token
+            }
             const char * V_row = KV_smem + r * V_stride_smem;
 #pragma unroll
             for (int i_VKQ_0 = 0; i_VKQ_0 < D / 2; i_VKQ_0 += 2 * WARP_SIZE) {
@@ -398,18 +415,42 @@ static void ggml_cuda_flash_attn_ext_dp4a_sm61_launch(ggml_backend_cuda_context 
     float max_bias = 0.0f;
     memcpy(&max_bias, (const float *) dst->op_params + 1, sizeof(float));
 
+    // exact sparse gather: visible columns per query tile are compacted from the mask
+    // (union over the tile's queries), the kernel still applies the per-query mask,
+    // so enabling it never changes semantics, only which rows are loaded/computed.
+    // GGML_SM61_SPARSE_PP_PCT relaxes the prefill (n_tokens>1) profitability bound
+    // from ncols1*n_sel <= n_kv/2 to ncols1*n_sel*100 <= PCT*n_kv. Default 300
+    // (measured 09.12.2026: PCT 200-500 all ~183 t/s pp16384, insensitive plateau).
+    static const int sparse_pp_pct = []() {
+        const char * env = getenv("GGML_SM61_SPARSE_PP_PCT");
+        return env ? std::atoi(env) : 300;
+    }();
+    const int64_t sparse_bound = int64_t(ncols1) * n_kv_max_query;
+    const bool sparse_profitable = sparse_bound <= n_kv / 2 ||
+        (sparse_pp_pct > 0 && Q->ne[1] > 1 && sparse_bound * 100 <= int64_t(sparse_pp_pct) * n_kv);
     const bool use_sparse = logit_softcap == 0.0f && mask &&
         mask->ne[0] == n_kv && mask->ne[1] >= Q->ne[1] && mask->ne[2] == 1 &&
         !dst->src[5] && max_bias == 0.0f && n_kv_max_query > 0 &&
-        int64_t(ncols1) * n_kv_max_query <= n_kv / 2;
+        sparse_profitable;
+
+    // GGML_SM61_FA_SKIP_MASKED=1 enables the per-warp masked-row skip. Measured 09.12.2026:
+    // shfl overhead outweighs saved dots (union lists barely exceed per-token selections);
+    // kept env-gated default off for A/B.
+    static const bool skip_masked = []() {
+        const char * env = getenv("GGML_SM61_FA_SKIP_MASKED");
+        return env ? std::atoi(env) != 0 : false;
+    }();
 
     fattn_kernel_t fattn_kernel = nullptr;
     if (logit_softcap == 0.0f) {
         fattn_kernel = use_sparse
-            ? flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, true>
-            : flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, false>;
+            ? (skip_masked ? flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, true, true>
+                           : flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, true, false>)
+            : (skip_masked ? flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, false, true>
+                           : flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, false, false, false>);
     } else {
-        fattn_kernel = flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, true, false>;
+        fattn_kernel = skip_masked ? flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, true, false, true>
+                                   : flash_attn_ext_dp4a_sm61<D, ncols1, ncols2, type_K, type_V, true, false, false>;
     }
     launch_fattn<D, ncols1, ncols2, char, char>(ctx, dst, fattn_kernel, nwarps, nbytes_shared, WARP_SIZE, false, false, false, use_sparse);
 }

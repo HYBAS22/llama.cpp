@@ -932,6 +932,18 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
                     }
                 }
             }
+            // sm_61 prefill: the tile kernel converts q8 KV to f16 and runs dense over the full
+            // depth; the dp4a vec kernel reads q8 KV in place and supports exact sparse gather.
+            // For sparse-intent graphs (n_kv_max > 0: qwen4exp/deepseek4 QSA) route every query
+            // count to vec/dp4a. Measured 09.12.2026 pp16384 165-168 -> 183 t/s, server pp +49%
+            // at 8k, PPL/greedy identical. GGML_SM61_FORCE_VEC_PP=0 restores the old routing.
+            static const bool sm61_force_vec_pp = []() {
+                const char * env = getenv("GGML_SM61_FORCE_VEC_PP");
+                return env ? std::atoi(env) != 0 : true;
+            }();
+            if (sm61_force_vec_pp && dp4a_sm61_supported && n_kv_max > 0) {
+                return BEST_FATTN_KERNEL_VEC;
+            }
             if (Q->ne[1] <= 2 || dp4a_sm61_prefer_vec) {
                 return BEST_FATTN_KERNEL_VEC;
             }

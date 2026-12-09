@@ -641,6 +641,19 @@ void ggml_cuda_flash_attn_ext_vec_case(ggml_backend_cuda_context & ctx, ggml_ten
                     ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 4, type_K, type_V>(ctx, dst, logit_softcap);
                     return;
                 } else {
+                    // experiment: with exact sparse gather on prefill, a smaller query tile
+                    // shrinks the union list (less wasted KQ for masked rows) at the cost of
+                    // reloading K/V rows per tile. GGML_SM61_SPARSE_PP_NCOLS1 in {1,2}, default 4.
+                    const char * pp_env = getenv("GGML_SM61_SPARSE_PP_NCOLS1");
+                    const int pp_ncols1 = pp_env ? std::atoi(pp_env) : 0;
+                    if (pp_ncols1 == 1) {
+                        ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 1, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                        return;
+                    }
+                    if (pp_ncols1 == 2) {
+                        ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 2, 4, type_K, type_V>(ctx, dst, logit_softcap);
+                        return;
+                    }
                     ggml_cuda_flash_attn_ext_dp4a_sm61_launch<D, 4, 4, type_K, type_V>(ctx, dst, logit_softcap);
                     return;
                 }
